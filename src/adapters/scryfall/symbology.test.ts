@@ -64,6 +64,22 @@ describe('getSymbolImage', () => {
     expect(Image).not.toHaveBeenCalled();
   });
 
+  test('retries a failed symbol image and shares the retry across cards', async () => {
+    vi.resetModules();
+    const { getSymbolImage: load } = await import('./symbology');
+    vi.mocked(Image).mockImplementationOnce(function () {
+      const image = new FakeImage();
+      queueMicrotask(() => image.onerror?.());
+      return image as unknown as HTMLImageElement;
+    });
+
+    await expect(load('{W}')).resolves.toBeUndefined();
+    const [first, second] = await Promise.all([load('{W}'), load('{W}')]);
+    expect(first?.src).toBe('white.svg');
+    expect(second).toBe(first);
+    expect(Image).toHaveBeenCalledTimes(2);
+  });
+
   test('fetches the symbols again when fetching them failed, drawing placeholders meanwhile', async () => {
     vi.resetModules();
     const api = await import('./api');

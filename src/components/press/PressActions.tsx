@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SettingsPanel } from '../settings';
 import type { PdfExportOptions } from '../../adapters/jspdf';
@@ -20,11 +20,13 @@ const PressActions = ({
   isExporting,
   onClear,
   onExport,
+  children,
 }: {
   canExport: boolean;
   isExporting: boolean;
   onClear: () => void;
   onExport: (options: PdfExportOptions) => void;
+  children?: ReactNode;
 }) => {
   const { t } = useTranslation();
   const clearDialogRef = useRef<HTMLDialogElement>(null);
@@ -68,6 +70,7 @@ const PressActions = ({
             </button>
           </div>
         </div>
+        <div className="container">{children}</div>
       </div>
       <Popup ref={clearDialogRef} className="clear-panel">
         <p>{t('clear_panel.message')}</p>

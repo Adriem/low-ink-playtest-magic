@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
 
-import './CardLoadErrors.css';
+import PressNotice from './PressNotice';
 
 /**
  * Notice of the cards that couldn't be added, e.g. misspelled ones in a card
@@ -13,22 +13,14 @@ const CardLoadErrors = ({ cardNames, onDismiss }: { cardNames: string[]; onDismi
   const { t } = useTranslation();
 
   return (
-    <div className="card-load-errors" role="alert">
-      <button
-        type="button"
-        className="icon-button card-load-errors-dismiss"
-        aria-label={t('card_load_errors.dismiss')}
-        onClick={onDismiss}
-      >
-        ×
-      </button>
+    <PressNotice onDismiss={onDismiss}>
       <p>{t('card_load_errors.message', { count: cardNames.length })}</p>
       <ul>
         {cardNames.map((cardName) => (
           <li key={cardName}>{cardName}</li>
         ))}
       </ul>
-    </div>
+    </PressNotice>
   );
 };
 

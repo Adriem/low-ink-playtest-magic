@@ -5,6 +5,7 @@ vi.mock('jspdf', () => ({ jsPDF: vi.fn() }));
 vi.mock('./adapters/scryfall', () => ({
   fetchCard: vi.fn(),
   getSymbolImage: vi.fn(() => Promise.resolve(undefined)),
+  onSymbolLoadError: vi.fn(),
 }));
 
 test('renders the footer, with where to report issues', () => {

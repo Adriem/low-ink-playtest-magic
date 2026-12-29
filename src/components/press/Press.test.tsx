@@ -3,7 +3,9 @@ import type { RefCallback } from 'react';
 import Press from './Press';
 import { SettingsContextProvider } from '../settings';
 import { exportToPDF } from '../../adapters/jspdf';
-import { fetchCard, fetchCollection } from '../../adapters/scryfall';
+import { fetchCard, fetchCollection, getSymbolImage } from '../../adapters/scryfall';
+import * as api from '../../adapters/scryfall/api';
+import * as canvasRendering from '../cards/common/canvasRendering';
 import type { CardFace } from '../../domain/cards';
 import { overrideFlag, testCard, testFace } from '../../testUtils';
 import { loadFromStorage, saveToStorage } from '../../utils/storage';
@@ -42,10 +44,10 @@ vi.mock('../../adapters/jspdf', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../adapters/jspdf')>()),
   exportToPDF: vi.fn(),
 }));
-vi.mock('../../adapters/scryfall', () => ({
+vi.mock('../../adapters/scryfall', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../adapters/scryfall')>()),
   fetchCard: vi.fn(),
   fetchCollection: vi.fn(),
-  getSymbolImage: vi.fn(() => Promise.resolve(undefined)),
 }));
 
 const singleCard = testCard({ name: 'Colossal Dreadmaw', set: 'm21', multiverseIds: ['1'] });
@@ -203,6 +205,22 @@ test('shows a card that loads while a card added before it is still loading', as
   expect(screen.getByRole('status')).toHaveTextContent('Loading card details');
 });
 
+test('shows one dismissible notice when several mana symbols cannot load', async () => {
+  vi.spyOn(api, 'fetchSymbology').mockRejectedValue(new Error('Offline'));
+  renderPress();
+
+  await act(async () => {
+    await Promise.all([getSymbolImage('{W}'), getSymbolImage('{U}')]);
+  });
+
+  const notice = screen.getByRole('alert');
+  expect(notice).toHaveTextContent(/mana symbols/i);
+  expect(notice).toHaveTextContent(/try again/i);
+  expect(screen.getByRole('button', { name: 'Export' })).toBeEnabled();
+  fireEvent.click(within(notice).getByRole('button', { name: 'Dismiss' }));
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});
+
 describe('exporting', () => {
   const exportedCardNames = () => {
     const [canvases] = vi.mocked(exportToPDF).mock.calls[0];
@@ -257,9 +275,27 @@ describe('exporting', () => {
     exportPress();
 
     expect(screen.getByRole('button', { name: 'Exporting…' })).toBeDisabled();
-    await waitFor(() => expect(alert).toHaveBeenCalledWith("Couldn't export the cards: Out of memory"));
+    const notice = await screen.findByRole('alert');
+    expect(notice).toHaveTextContent("Couldn't export the cards: Out of memory");
+    expect(alert).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Export' })).toBeEnabled();
-    alert.mockRestore();
+    fireEvent.click(within(notice).getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  test('still exports unfinished cards and clears the warning on the next export', async () => {
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    vi.spyOn(canvasRendering, 'whenRendered').mockResolvedValueOnce(false);
+    renderPress();
+
+    exportPress();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/may come out blank/i);
+    expect(exportToPDF).toHaveBeenCalledTimes(1);
+    expect(alert).not.toHaveBeenCalled();
+
+    exportPress();
+    await waitFor(() => expect(exportToPDF).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   test('does not export when canceling', async () => {

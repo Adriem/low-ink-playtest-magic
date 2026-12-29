@@ -10,6 +10,7 @@ import CardLoadErrors from './CardLoadErrors';
 import CardSearchForm from './CardSearchForm';
 import { CardOverlayProvider } from './CardOverlayContext';
 import PressActions from './PressActions';
+import PressNotice from './PressNotice';
 import SheetSlot from './SheetSlot';
 import { useSetting, useCardPalette, isSettingAvailable } from '../settings';
 import { useFlag } from '../../hooks/useFlag';
@@ -23,7 +24,7 @@ import { useKeyedRefs } from '../../hooks/useKeyedRefs';
 import { loadFromStorage, saveToStorage, type StorageKey } from '../../utils/storage';
 import { isLoadingCard, type CollectionCard, type SheetItem } from '../../domain/press';
 import type { Card as CardModel } from '../../domain/cards';
-import i18n from '../../i18n';
+import { onSymbolLoadError } from '../../adapters/scryfall';
 
 const CARD_COLLECTION_STORAGE_KEY: StorageKey = 'press:CARD_COLLECTION@1';
 
@@ -76,6 +77,13 @@ const Press = () => {
   );
   const cardCanvases = useKeyedRefs<HTMLCanvasElement>();
   const [isExporting, setIsExporting] = useState(false);
+  const [exportNotice, setExportNotice] = useState('');
+  const [symbolsFailed, setSymbolsFailed] = useState(false);
+
+  useEffect(() => {
+    return onSymbolLoadError(() => setSymbolsFailed(true));
+  }, []);
+
   // Cards still loading have nothing to export yet
   const isLoadingCards = cardCollection.some(isLoadingCard);
 
@@ -104,7 +112,17 @@ const Press = () => {
     setFailedCardNames([]);
   }, []);
 
+  const handleExportNoticeDismiss = useCallback(() => {
+    setExportNotice('');
+  }, []);
+
+  const handleSymbolNoticeDismiss = useCallback(() => {
+    setSymbolsFailed(false);
+  }, []);
+
   const handleClear = useCallback(() => {
+    setExportNotice('');
+    setSymbolsFailed(false);
     clearCollection();
   }, [clearCollection]);
 
@@ -134,9 +152,13 @@ const Press = () => {
     (options: PdfExportOptions) => {
       const canvases = sheetKeys.flat().flatMap((key) => cardCanvases.get(key) ?? []);
 
+      setExportNotice('');
       setIsExporting(true);
       void exportCardsToPdf(canvases, options)
-        .catch((error: Error) => window.alert(t('press.export_error', { message: error.message })))
+        .then((complete) => {
+          if (!complete) setExportNotice(t('press.export_incomplete'));
+        })
+        .catch((error: Error) => setExportNotice(t('press.export_error', { message: error.message })))
         .finally(() => setIsExporting(false));
     },
     [sheetKeys, cardCanvases, t],
@@ -156,7 +178,12 @@ const Press = () => {
           isExporting={isExporting}
           onClear={handleClear}
           onExport={handleExport}
-        />
+        >
+          {symbolsFailed && (
+            <PressNotice onDismiss={handleSymbolNoticeDismiss}>{t('press.symbols_unavailable')}</PressNotice>
+          )}
+          {exportNotice && <PressNotice onDismiss={handleExportNoticeDismiss}>{exportNotice}</PressNotice>}
+        </PressActions>
       )}
       <CardOverlayProvider
         collectionSize={cardCollection.length}
@@ -238,12 +265,13 @@ const Press = () => {
 /**
  * Export the cards to a PDF once they're completely drawn, so images still
  * loading aren't missing from it.
+ *
+ * @returns Whether all the cards finished drawing before the export
  */
 const exportCardsToPdf = async (canvases: HTMLCanvasElement[], options: PdfExportOptions) => {
   const rendered = await Promise.all(canvases.map((canvas) => whenRendered(canvas, RENDER_TIMEOUT_MS)));
-  if (rendered.includes(false)) window.alert(i18n.t('press.export_incomplete'));
-
   await exportToPDF(canvases, options);
+  return !rendered.includes(false);
 };
 
 const loadPersistedCards = () => {

@@ -15,7 +15,9 @@
     "loading_card": "Loading card",
     "back_to_top": "Back to top",
     "export_error": "Couldn't export the cards: {{message}}",
-    "export_incomplete": "Some cards haven't finished drawing. They may come out blank in the PDF."
+    "export_incomplete": "Some cards haven't finished drawing. They may come out blank in the PDF.",
+    "symbols_unavailable": "Some mana symbols couldn't load. We'll try again the next time the cards are drawn.",
+    "dismiss": "Dismiss"
   },
   "press_actions": {
     "clear": "Clear",
@@ -157,8 +159,7 @@
   },
   "card_load_errors": {
     "message_one": "Couldn't add this card. Check its spelling, or try again:",
-    "message_other": "Couldn't add these {{count}} cards. Check their spelling, or try again:",
-    "dismiss": "Dismiss"
+    "message_other": "Couldn't add these {{count}} cards. Check their spelling, or try again:"
   },
   "card_footer": {
     "illustrator": "Illus. {{artist}}",

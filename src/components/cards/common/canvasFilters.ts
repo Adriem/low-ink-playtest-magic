@@ -209,6 +209,13 @@ export const lightenGrayscale = (ctx: CanvasRenderingContext2D, sx: number, sy: 
   ctx.putImageData(imagePixels, sx, sy);
 };
 
+/** Number of buckets for linear-time edge strength percentile selection */
+const STRENGTH_HISTOGRAM_BUCKETS = 1024;
+
+/** Tangent of 22.5° and 67.5°, used to quantize edge gradient angles without `Math.atan2` */
+const TAN_22_5 = Math.SQRT2 - 1;
+const TAN_67_5 = Math.SQRT2 + 1;
+
 /**
  * Trace the contours of the art in an area of the canvas as thin gray lines
  * on white, with adaptive thresholds. Nothing else of the art stays.
@@ -234,26 +241,140 @@ export const traceContoursAdaptive = (
 ) => {
   const imagePixels = ctx.getImageData(sx, sy, sw, sh);
   const { data, width, height } = imagePixels;
+  const pixelCount = width * height;
 
-  const { strengths, thinStrengths } = getEdgeStrengths(blur(getBrightnesses(data), width, height), width, height);
+  const { strengths, thinStrengths, maxStrength } = getEdgeStrengths(
+    blur(getBrightnesses(data), width, height),
+    width,
+    height,
+  );
   // The thresholds come from the edges before thinning them, which leaves most pixels with no strength
-  const sortedStrengths = strengths.slice().sort();
-  const levels = CONTOUR_LINES.map(({ share, ...level }) => {
-    const threshold = sortedStrengths[Math.floor((1 - share) * (sortedStrengths.length - 1))];
-    return { ...level, threshold: Math.max(threshold, MIN_CONTOUR_STRENGTH) };
-  });
+  const thresholds = getContourThresholds(strengths, maxStrength);
 
-  const pixelLevels = Array.from(thinStrengths, (strength) => levels.find(({ threshold }) => strength > threshold));
-  const shades = Float64Array.from(pixelLevels, (level) => (level && !level.connectedOnly ? level.shade : 255));
+  const shades = new Uint8Array(pixelCount);
+  const extensionShades = new Uint8Array(pixelCount);
+  shades.fill(255);
+  extensionShades.fill(255);
+
+  const levelCount = CONTOUR_LINES.length;
+  let lowestThreshold = Infinity;
+  for (let l = 0; l < levelCount; l++) {
+    if (thresholds[l] < lowestThreshold) lowestThreshold = thresholds[l];
+  }
+
+  for (let i = 0; i < pixelCount; i++) {
+    const strength = thinStrengths[i];
+    if (strength <= lowestThreshold) continue;
+    for (let l = 0; l < levelCount; l++) {
+      if (strength > thresholds[l]) {
+        if (CONTOUR_LINES[l].connectedOnly) {
+          extensionShades[i] = CONTOUR_LINES[l].shade;
+        } else {
+          shades[i] = CONTOUR_LINES[l].shade;
+        }
+        break;
+      }
+    }
+  }
+
   // Noise is removed before extending the lines, so weak edges don't make it long enough to stay
-  removeShortContours(shades, width, height);
-  const extensionShades = Float64Array.from(pixelLevels, (level) => (level?.connectedOnly ? level.shade : 255));
-  extendContours(shades, extensionShades, width, height);
+  const queue = new Int32Array(pixelCount);
+  removeShortContours(shades, width, height, queue);
+  extendContours(shades, extensionShades, width, height, queue);
 
-  for (const [i, shade] of shades.entries()) {
-    data[i * 4] = data[i * 4 + 1] = data[i * 4 + 2] = shade;
+  for (let i = 0, p = 0; i < pixelCount; i++, p += 4) {
+    const shade = shades[i];
+    data[p] = data[p + 1] = data[p + 2] = shade;
   }
   ctx.putImageData(imagePixels, sx, sy);
+};
+
+/**
+ * Exact edge-strength threshold for each entry in `CONTOUR_LINES`, computed
+ * in linear time via a coarse histogram followed by exact selection inside
+ * only the buckets that contain the requested percentiles.
+ */
+const getContourThresholds = (strengths: Float64Array, maxStrength: number): Float64Array => {
+  const levelCount = CONTOUR_LINES.length;
+  const thresholds = new Float64Array(levelCount);
+  const n = strengths.length;
+  if (n === 0 || maxStrength <= MIN_CONTOUR_STRENGTH) {
+    thresholds.fill(MIN_CONTOUR_STRENGTH);
+    return thresholds;
+  }
+
+  const counts = new Uint32Array(STRENGTH_HISTOGRAM_BUCKETS);
+  const valueBuckets = STRENGTH_HISTOGRAM_BUCKETS - 1;
+  const range = maxStrength - MIN_CONTOUR_STRENGTH;
+  const scale = valueBuckets / range;
+
+  for (let i = 0; i < n; i++) {
+    const s = strengths[i];
+    if (s <= MIN_CONTOUR_STRENGTH) {
+      counts[0]++;
+    } else {
+      let bucket = 1 + Math.floor((s - MIN_CONTOUR_STRENGTH) * scale);
+      if (bucket >= STRENGTH_HISTOGRAM_BUCKETS) bucket = STRENGTH_HISTOGRAM_BUCKETS - 1;
+      counts[bucket]++;
+    }
+  }
+
+  const targetSlots = new Int8Array(levelCount);
+  const targetOffsets = new Int32Array(levelCount);
+  const bucketToSlot = new Int8Array(STRENGTH_HISTOGRAM_BUCKETS);
+  bucketToSlot.fill(-1);
+  const slotValues: Float64Array[] = [];
+  const slotLengths = new Int32Array(levelCount);
+
+  for (let l = 0; l < levelCount; l++) {
+    const targetIndex = Math.floor((1 - CONTOUR_LINES[l].share) * (n - 1));
+    if (targetIndex < counts[0]) {
+      thresholds[l] = MIN_CONTOUR_STRENGTH;
+      targetSlots[l] = -1;
+      continue;
+    }
+
+    let seen = counts[0];
+    let bucket = 1;
+    while (bucket < STRENGTH_HISTOGRAM_BUCKETS - 1 && seen + counts[bucket] <= targetIndex) {
+      seen += counts[bucket];
+      bucket++;
+    }
+    let slot = bucketToSlot[bucket];
+    if (slot === -1) {
+      slot = slotValues.length;
+      bucketToSlot[bucket] = slot;
+      slotValues.push(new Float64Array(counts[bucket]));
+    }
+    targetSlots[l] = slot;
+    targetOffsets[l] = targetIndex - seen;
+  }
+
+  if (slotValues.length > 0) {
+    for (let i = 0; i < n; i++) {
+      const s = strengths[i];
+      if (s <= MIN_CONTOUR_STRENGTH) continue;
+      let bucket = 1 + Math.floor((s - MIN_CONTOUR_STRENGTH) * scale);
+      if (bucket >= STRENGTH_HISTOGRAM_BUCKETS) bucket = STRENGTH_HISTOGRAM_BUCKETS - 1;
+      const slot = bucketToSlot[bucket];
+      if (slot !== -1) {
+        slotValues[slot][slotLengths[slot]++] = s;
+      }
+    }
+
+    for (let s = 0; s < slotValues.length; s++) {
+      slotValues[s].sort();
+    }
+
+    for (let l = 0; l < levelCount; l++) {
+      const slot = targetSlots[l];
+      if (slot !== -1) {
+        thresholds[l] = Math.max(slotValues[slot][targetOffsets[l]], MIN_CONTOUR_STRENGTH);
+      }
+    }
+  }
+
+  return thresholds;
 };
 
 /**
@@ -261,18 +382,38 @@ export const traceContoursAdaptive = (
  * the pixels of another grid of shades connected to them, directly or through
  * each other, by their sides or corners.
  */
-const extendContours = (shades: Float64Array, extensionShades: Float64Array, width: number, height: number) => {
-  const reached: number[] = [];
-  for (const [i, shade] of shades.entries()) {
-    if (shade !== 255) reached.push(i);
+const extendContours = (
+  shades: Uint8Array,
+  extensionShades: Uint8Array,
+  width: number,
+  height: number,
+  queue: Int32Array,
+) => {
+  let tail = 0;
+  for (let i = 0; i < shades.length; i++) {
+    if (shades[i] !== 255) queue[tail++] = i;
   }
 
-  for (let next = 0; next < reached.length; next++) {
-    forEachNeighbor(reached[next], width, height, (neighbor) => {
-      if (shades[neighbor] !== 255 || extensionShades[neighbor] === 255) return;
-      shades[neighbor] = extensionShades[neighbor];
-      reached.push(neighbor);
-    });
+  const maxX = width - 1;
+  const maxY = height - 1;
+  for (let head = 0; head < tail; head++) {
+    const pos = queue[head];
+    const x = pos % width;
+    const y = (pos - x) / width;
+    const yStart = y > 0 ? y - 1 : 0;
+    const yEnd = y < maxY ? y + 1 : maxY;
+    const xStart = x > 0 ? x - 1 : 0;
+    const xEnd = x < maxX ? x + 1 : maxX;
+
+    for (let ny = yStart; ny <= yEnd; ny++) {
+      const rowOffset = ny * width;
+      for (let nx = xStart; nx <= xEnd; nx++) {
+        const neighbor = rowOffset + nx;
+        if (neighbor === pos || shades[neighbor] !== 255 || extensionShades[neighbor] === 255) continue;
+        shades[neighbor] = extensionShades[neighbor];
+        queue[tail++] = neighbor;
+      }
+    }
   }
 };
 
@@ -281,41 +422,113 @@ const extendContours = (shades: Float64Array, extensionShades: Float64Array, wid
  * `MIN_CONTOUR_PIXELS`: the pixels that aren't white, connected to each other
  * by their sides or corners.
  */
-const removeShortContours = (shades: Float64Array, width: number, height: number) => {
+const removeShortContours = (shades: Uint8Array, width: number, height: number, queue: Int32Array) => {
   const seen = new Uint8Array(shades.length);
+  const maxX = width - 1;
+  const maxY = height - 1;
+
   for (let start = 0; start < shades.length; start++) {
     if (seen[start] || shades[start] === 255) continue;
 
     // Every pixel of the contour, found from its neighbors
-    const contour = [start];
+    let tail = 0;
+    queue[tail++] = start;
     seen[start] = 1;
-    for (let next = 0; next < contour.length; next++) {
-      forEachNeighbor(contour[next], width, height, (neighbor) => {
-        if (seen[neighbor] || shades[neighbor] === 255) return;
-        seen[neighbor] = 1;
-        contour.push(neighbor);
-      });
+
+    for (let head = 0; head < tail; head++) {
+      const pos = queue[head];
+      const x = pos % width;
+      const y = (pos - x) / width;
+      const yStart = y > 0 ? y - 1 : 0;
+      const yEnd = y < maxY ? y + 1 : maxY;
+      const xStart = x > 0 ? x - 1 : 0;
+      const xEnd = x < maxX ? x + 1 : maxX;
+
+      for (let ny = yStart; ny <= yEnd; ny++) {
+        const rowOffset = ny * width;
+        for (let nx = xStart; nx <= xEnd; nx++) {
+          const neighbor = rowOffset + nx;
+          if (seen[neighbor] || shades[neighbor] === 255) continue;
+          seen[neighbor] = 1;
+          queue[tail++] = neighbor;
+        }
+      }
     }
 
-    if (contour.length < MIN_CONTOUR_PIXELS) {
-      for (const pixel of contour) shades[pixel] = 255;
+    if (tail < MIN_CONTOUR_PIXELS) {
+      for (let i = 0; i < tail; i++) shades[queue[i]] = 255;
     }
   }
 };
 
 /**
- * Values of a grid blurred with the average of each value and its neighbors.
+ * Values of a grid blurred with the average of each value and its neighbors,
+ * unrolled over interior pixels to avoid per-neighbor bounds clamping while
+ * preserving the exact addition order.
  */
 const blur = (values: Float64Array, width: number, height: number): Float64Array => {
   const blurred = new Float64Array(values.length);
+  if (width === 0 || height === 0) return blurred;
+
+  const lastX = width - 1;
+  const lastY = height - 1;
   for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      let sum = 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) sum += getClamped(values, width, height, x + dx, y + dy);
-      }
-      blurred[y * width + x] = sum / 9;
+    const prevRow = (y > 0 ? y - 1 : 0) * width;
+    const currRow = y * width;
+    const nextRow = (y < lastY ? y + 1 : lastY) * width;
+
+    if (width === 1) {
+      blurred[currRow] =
+        (values[prevRow] +
+          values[prevRow] +
+          values[prevRow] +
+          values[currRow] +
+          values[currRow] +
+          values[currRow] +
+          values[nextRow] +
+          values[nextRow] +
+          values[nextRow]) /
+        9;
+      continue;
     }
+
+    blurred[currRow] =
+      (values[prevRow] +
+        values[prevRow] +
+        values[prevRow + 1] +
+        values[currRow] +
+        values[currRow] +
+        values[currRow + 1] +
+        values[nextRow] +
+        values[nextRow] +
+        values[nextRow + 1]) /
+      9;
+
+    for (let x = 1; x < lastX; x++) {
+      blurred[currRow + x] =
+        (values[prevRow + x - 1] +
+          values[prevRow + x] +
+          values[prevRow + x + 1] +
+          values[currRow + x - 1] +
+          values[currRow + x] +
+          values[currRow + x + 1] +
+          values[nextRow + x - 1] +
+          values[nextRow + x] +
+          values[nextRow + x + 1]) /
+        9;
+    }
+
+    blurred[currRow + lastX] =
+      (values[prevRow + lastX - 1] +
+        values[prevRow + lastX] +
+        values[prevRow + lastX] +
+        values[currRow + lastX - 1] +
+        values[currRow + lastX] +
+        values[currRow + lastX] +
+        values[nextRow + lastX - 1] +
+        values[nextRow + lastX] +
+        values[nextRow + lastX]) /
+      9;
   }
   return blurred;
 };
@@ -330,80 +543,155 @@ const getEdgeStrengths = (
   values: Float64Array,
   width: number,
   height: number,
-): { strengths: Float64Array; thinStrengths: Float64Array } => {
-  const at = (x: number, y: number) => getClamped(values, width, height, x, y);
-  const strengths = new Float64Array(values.length);
-  // Neighbor across the edge, as the step from each value to it
-  const steps = new Array<[number, number]>(values.length);
+): { strengths: Float64Array; thinStrengths: Float64Array; maxStrength: number } => {
+  const length = values.length;
+  const strengths = new Float64Array(length);
+  const thinStrengths = new Float64Array(length);
+  if (width === 0 || height === 0) return { strengths, thinStrengths, maxStrength: 0 };
+
+  // Quantized direction across the edge: 0 = [1, 0], 1 = [1, 1], 2 = [0, 1], 3 = [1, -1]
+  const directions = new Uint8Array(length);
+  const lastX = width - 1;
+  const lastY = height - 1;
+  let maxStrength = 0;
+
   for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const gx =
-        at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2 * at(x - 1, y) - at(x - 1, y + 1);
-      const gy =
-        at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2 * at(x, y - 1) - at(x + 1, y - 1);
-      strengths[y * width + x] = Math.hypot(gx, gy);
-      steps[y * width + x] = getStepAcrossEdge(gx, gy);
+    const prevRow = (y > 0 ? y - 1 : 0) * width;
+    const currRow = y * width;
+    const nextRow = (y < lastY ? y + 1 : lastY) * width;
+
+    // Left border (x = 0)
+    {
+      const right = lastX > 0 ? 1 : 0;
+      const tl = values[prevRow];
+      const tc = tl;
+      const tr = values[prevRow + right];
+      const ml = values[currRow];
+      const mr = values[currRow + right];
+      const bl = values[nextRow];
+      const bc = bl;
+      const br = values[nextRow + right];
+      const gx = tr + 2 * mr + br - tl - 2 * ml - bl;
+      const gy = bl + 2 * bc + br - tl - 2 * tc - tr;
+      const strength = Math.hypot(gx, gy);
+      strengths[currRow] = strength;
+      if (strength > maxStrength) maxStrength = strength;
+      directions[currRow] = getDirectionAcrossEdge(gx, gy);
+    }
+
+    // Interior columns (1 <= x < lastX)
+    for (let x = 1; x < lastX; x++) {
+      const tl = values[prevRow + x - 1];
+      const tc = values[prevRow + x];
+      const tr = values[prevRow + x + 1];
+      const ml = values[currRow + x - 1];
+      const mr = values[currRow + x + 1];
+      const bl = values[nextRow + x - 1];
+      const bc = values[nextRow + x];
+      const br = values[nextRow + x + 1];
+
+      const gx = tr + 2 * mr + br - tl - 2 * ml - bl;
+      const gy = bl + 2 * bc + br - tl - 2 * tc - tr;
+      const strength = Math.hypot(gx, gy);
+      const idx = currRow + x;
+      strengths[idx] = strength;
+      if (strength > maxStrength) maxStrength = strength;
+      directions[idx] = getDirectionAcrossEdge(gx, gy);
+    }
+
+    // Right border (x = lastX, when width > 1)
+    if (lastX > 0) {
+      const tl = values[prevRow + lastX - 1];
+      const tc = values[prevRow + lastX];
+      const tr = tc;
+      const ml = values[currRow + lastX - 1];
+      const mr = values[currRow + lastX];
+      const bl = values[nextRow + lastX - 1];
+      const bc = values[nextRow + lastX];
+      const br = bc;
+      const gx = tr + 2 * mr + br - tl - 2 * ml - bl;
+      const gy = bl + 2 * bc + br - tl - 2 * tc - tr;
+      const strength = Math.hypot(gx, gy);
+      const idx = currRow + lastX;
+      strengths[idx] = strength;
+      if (strength > maxStrength) maxStrength = strength;
+      directions[idx] = getDirectionAcrossEdge(gx, gy);
     }
   }
 
-  const thinStrengths = new Float64Array(values.length);
   for (let y = 0; y < height; y++) {
+    const currRow = y * width;
+    const isBorderY = y === 0 || y === lastY;
+
     for (let x = 0; x < width; x++) {
-      const strength = strengths[y * width + x];
-      const [dx, dy] = steps[y * width + x];
-      const before = getClamped(strengths, width, height, x - dx, y - dy);
-      const after = getClamped(strengths, width, height, x + dx, y + dy);
+      const idx = currRow + x;
+      const strength = strengths[idx];
+      if (strength === 0) continue;
+
+      const dir = directions[idx];
+      let before: number;
+      let after: number;
+
+      if (!isBorderY && x > 0 && x < lastX) {
+        if (dir === 0) {
+          before = strengths[idx - 1];
+          after = strengths[idx + 1];
+        } else if (dir === 1) {
+          before = strengths[idx - width - 1];
+          after = strengths[idx + width + 1];
+        } else if (dir === 2) {
+          before = strengths[idx - width];
+          after = strengths[idx + width];
+        } else {
+          before = strengths[idx + width - 1];
+          after = strengths[idx - width + 1];
+        }
+      } else {
+        const dx = dir === 2 ? 0 : 1;
+        const dy = dir === 0 ? 0 : dir === 3 ? -1 : 1;
+        const bx = x - dx < 0 ? 0 : x - dx > lastX ? lastX : x - dx;
+        const by = y - dy < 0 ? 0 : y - dy > lastY ? lastY : y - dy;
+        const ax = x + dx < 0 ? 0 : x + dx > lastX ? lastX : x + dx;
+        const ay = y + dy < 0 ? 0 : y + dy > lastY ? lastY : y + dy;
+        before = strengths[by * width + bx];
+        after = strengths[ay * width + ax];
+      }
+
       // Of two equally strong values in the middle of an edge, only the first one is kept
-      if (strength > before && strength >= after) thinStrengths[y * width + x] = strength;
+      if (strength > before && strength >= after) thinStrengths[idx] = strength;
     }
   }
-  return { strengths, thinStrengths };
+
+  return { strengths, thinStrengths, maxStrength };
 };
 
 /**
- * Step to the nearest neighbor in the direction the values change fastest,
- * across the edge: right, down-right, down or up-right (y grows downwards).
+ * Quantized direction to the nearest neighbor across the edge:
+ * 0 = right [1, 0], 1 = down-right [1, 1], 2 = down [0, 1], 3 = up-right [1, -1] (y grows downwards).
  */
-const getStepAcrossEdge = (gx: number, gy: number): [number, number] => {
-  const angle = ((Math.atan2(gy, gx) * 180) / Math.PI + 180) % 180;
-  if (angle < 22.5 || angle >= 157.5) return [1, 0];
-  if (angle < 67.5) return [1, 1];
-  if (angle < 112.5) return [0, 1];
-  return [1, -1];
-};
-
-/**
- * Call a function with each neighbor of a position of a grid, by its sides or
- * corners, inside the grid.
- */
-const forEachNeighbor = (position: number, width: number, height: number, callback: (neighbor: number) => void) => {
-  const x = position % width;
-  const y = Math.floor(position / width);
-  for (let dy = -1; dy <= 1; dy++) {
-    for (let dx = -1; dx <= 1; dx++) {
-      const nx = x + dx;
-      const ny = y + dy;
-      if ((dx !== 0 || dy !== 0) && nx >= 0 && nx < width && ny >= 0 && ny < height) callback(ny * width + nx);
-    }
+const getDirectionAcrossEdge = (gx: number, gy: number): number => {
+  if (gy === 0) return 0;
+  if (gx === 0) return 2;
+  const ax = gx < 0 ? -gx : gx;
+  const ay = gy < 0 ? -gy : gy;
+  if (gx > 0 === gy > 0) {
+    if (ay < ax * TAN_22_5) return 0;
+    if (ay < ax * TAN_67_5) return 1;
+    return 2;
   }
-};
-
-/**
- * Value of a grid at a position, or at the nearest one inside the grid.
- */
-const getClamped = (values: Float64Array, width: number, height: number, x: number, y: number): number => {
-  const clampedX = Math.min(Math.max(x, 0), width - 1);
-  const clampedY = Math.min(Math.max(y, 0), height - 1);
-  return values[clampedY * width + clampedX];
+  if (ay <= ax * TAN_22_5) return 0;
+  if (ay > ax * TAN_67_5) return 2;
+  return 3;
 };
 
 /**
  * Brightness of each pixel of some image data, from 0 to 255.
  */
 const getBrightnesses = (data: Uint8ClampedArray): Float64Array => {
-  const brightnesses = new Float64Array(data.length / 4);
-  for (let i = 0; i < brightnesses.length; i++) {
-    brightnesses[i] = 0.2126 * data[i * 4] + 0.7152 * data[i * 4 + 1] + 0.0722 * data[i * 4 + 2];
+  const pixelCount = data.length / 4;
+  const brightnesses = new Float64Array(pixelCount);
+  for (let i = 0, p = 0; i < pixelCount; i++, p += 4) {
+    brightnesses[i] = 0.2126 * data[p] + 0.7152 * data[p + 1] + 0.0722 * data[p + 2];
   }
   return brightnesses;
 };

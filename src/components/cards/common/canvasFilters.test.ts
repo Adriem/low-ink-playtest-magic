@@ -188,6 +188,45 @@ describe('tracing contours', () => {
     expect(new Set(shadesOf(flat))).toEqual(new Set([255]));
     expect(new Set(shadesOf(faint))).toEqual(new Set([255]));
   });
+
+  test('traces diagonal contours cleanly in both diagonal orientations', () => {
+    const size = 24;
+    const downRight = grayPixels(
+      Array.from({ length: size * size }, (_, i) => (i % size < Math.floor(i / size) ? 0 : 255)),
+    );
+    const upRight = grayPixels(
+      Array.from({ length: size * size }, (_, i) => ((i % size) + Math.floor(i / size) < size ? 0 : 255)),
+    );
+
+    traceContoursAdaptive(createCtx(downRight, size, size), 0, 0, size, size);
+    traceContoursAdaptive(createCtx(upRight, size, size), 0, 0, size, size);
+
+    const downRightShades = shadesOf(downRight);
+    const upRightShades = shadesOf(upRight);
+    for (let y = 3; y < size - 3; y++) {
+      // Along a 45° step edge, thinning keeps the two staircase pixels straddling the diagonal
+      const downRightRow = downRightShades.slice(y * size, (y + 1) * size);
+      expect(downRightRow).toEqual(Array.from({ length: size }, (_, x) => (x === y - 1 || x === y ? 100 : 255)));
+      const upRightRow = upRightShades.slice(y * size, (y + 1) * size);
+      expect(upRightRow).toEqual(
+        Array.from({ length: size }, (_, x) => (x === size - 1 - y || x === size - y ? 100 : 255)),
+      );
+    }
+  });
+
+  test('handles degenerate 1-pixel wide and 1-pixel tall areas without error', () => {
+    const oneByOne = grayPixels([120]);
+    const column = grayPixels(Array.from({ length: 20 }, (_, y) => (y < 10 ? 0 : 255)));
+    const row = grayPixels(Array.from({ length: 20 }, (_, x) => (x < 10 ? 0 : 255)));
+
+    traceContoursAdaptive(createCtx(oneByOne, 1, 1), 0, 0, 1, 1);
+    traceContoursAdaptive(createCtx(column, 1, 20), 0, 0, 1, 20);
+    traceContoursAdaptive(createCtx(row, 20, 1), 0, 0, 20, 1);
+
+    expect(shadesOf(oneByOne)).toEqual([255]);
+    expect(shadesOf(column)).toEqual(Array(20).fill(255));
+    expect(shadesOf(row)).toEqual(Array(20).fill(255));
+  });
 });
 
 // Gray pixels, as bright as their value
